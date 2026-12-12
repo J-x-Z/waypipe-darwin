@@ -192,6 +192,8 @@ if get_option('build_rs')
             'waypipe',
             '--test',
             'proto',
+            '--test',
+            'lifecycle',
             '-v',
             '--manifest-path',
             manifest,

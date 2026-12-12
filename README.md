@@ -2,7 +2,7 @@ Waypipe-Darwin
 ================================================================================
 
 This fork keeps Waypipe usable as a native macOS client while staying close to
-the upstream 0.11.2 codebase. The Darwin-specific work covers shared memory,
+the upstream 0.11.3 codebase. The Darwin-specific work covers shared memory,
 Unix sockets, process handling, and the transport path used by Cocoa-Way.
 
 `waypipe` is a proxy for [Wayland][l0] clients. It forwards Wayland messages and
