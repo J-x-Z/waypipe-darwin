@@ -111,24 +111,27 @@ pub enum DmabufDevice {
 }
 
 /** Most of the state used by the main loop (excluding in progress tasks and read/write buffers) */
-pub struct Globals {
-    /* Index of ShadowFd by ID; ShadowFds stay alive as long as they have
+pub struct Globals<'a> {
+    /** Index of ShadowFd by ID; ShadowFds stay alive as long as they have
      * some type of reference by the protocol objects or main code */
     pub map: BTreeMap<Rid, Weak<RefCell<ShadowFd>>>,
-    /* Newly created objects which have are waiting for RID->SFD translation */
+    /** Newly created objects which have are waiting for RID->SFD translation */
     fresh: BTreeMap<Rid, Rc<RefCell<ShadowFd>>>,
-    /* Keep pipes alive until no more progress feasible */
+    /** Keep pipes alive until no more progress feasible */
     pipes: Vec<Rc<RefCell<ShadowFd>>>,
 
+    /** Iff true, this is the waypipe client instance connecting to the Wayland compositor */
     pub on_display_side: bool,
+    /** Next ID to use for a new ShadowFd; negative iff on_display_side */
     pub max_local_id: i32,
 
-    /* Vulkan instance and other data; lazily loaded after client binds linux-dmabuf-v1 */
+    /** Vulkan instance and other data; lazily loaded after client binds linux-dmabuf-v1 */
     pub dmabuf_device: DmabufDevice,
 
     // note: slight space/time perf improvement may be possible by using different
     // maps for regular objects (which need only store 1 or 2 bytes/object)
     // and extended objects (which include a Box)
+    /** All Wayland objects that are being tracked */
     pub objects: BTreeMap<ObjId, WpObject>,
     /** Counter to distinguish buffer objects, because ObjIds can be recycled */
     pub max_buffer_uid: u64,
@@ -148,7 +151,8 @@ pub struct Globals {
      * creates to be safe. */
     pub screencopy_restrictions: BTreeMap<u32, Vec<u64>>,
 
-    pub opts: Options,
+    /** Options. */
+    pub opts: &'a Options,
 
     /* Waypipe communication protocol version. For waypipe-client, this is fixed;
      * for waypipe-server, this may increase from the baseline 16 to the actual
@@ -435,7 +439,8 @@ struct DiffDmabufTask {
 
 enum ReadDmabufResult {
     Vulkan(Arc<VulkanBuffer>),
-    Shm(Vec<u8>),
+    /** A slice of the copy output */
+    Shm((Arc<AlignedArray>, usize, usize)),
 }
 
 /** Task to compute the changed data for a DMABUF: final step to compute the diff */
@@ -1797,21 +1802,6 @@ fn process_sfd_msg(
                 ));
             };
 
-            if let Some(ref folder) = glob.opts.debug_store_video {
-                /* Debug option: all received video packets */
-                let mut full_path = folder.clone();
-                let filename = format!("packets-{}-{}", unistd::getpid(), remote_id);
-                full_path.push(std::ffi::OsStr::new(&filename));
-                let mut logfile = std::fs::File::options()
-                    .create(true)
-                    .append(true)
-                    .open(full_path)
-                    .unwrap();
-                let packet = &msg[8..];
-                use std::io::Write;
-                logfile.write_all(packet).unwrap();
-            }
-
             let DmabufDevice::Vulkan((_, ref vulk)) = glob.dmabuf_device else {
                 unreachable!();
             };
@@ -2393,17 +2383,7 @@ fn collect_updates(
             let (implicit_sync_file, must_poll) = dmabuf_setup_implicit_sync(data)?;
             data.using_implicit_sync = false;
 
-            let copied = if let DmabufImpl::Gbm(ref mut gbm_buf) = data.buf {
-                /* Copy out entire contents of buffer immediately and synchronously, do avoid
-                 * running into possible threading issues with libgbm. */
-                let mut v = vec![0; nominal_size];
-                gbm_buf.copy_from_dmabuf(data.view_row_stride, &mut v)?;
-                v
-            } else {
-                Vec::new()
-            };
-
-            if data.first_damage || !copied.is_empty() {
+            if data.first_damage {
                 /* The first time _any_ damage is reported, do a fill transfer and
                  * set up the mirror for future diffs. */
                 data.first_damage = false;
@@ -2412,6 +2392,20 @@ fn collect_updates(
                     /* Create mirror for use by future diff operations */
                     data.mirror = Some(Arc::new(Mirror::new(nominal_size, false)?));
                 }
+
+                let copied = if let DmabufImpl::Gbm(ref mut gbm_buf) = data.buf {
+                    /* Copy out entire contents of buffer immediately and synchronously, to avoid
+                     * running into possible threading issues with libgbm. */
+                    let mut v = AlignedArray::new(nominal_size);
+                    gbm_buf.copy_from_dmabuf(
+                        data.view_row_stride,
+                        v.get_mut(),
+                        &[(0, nominal_size)],
+                    )?;
+                    Some(Arc::new(v))
+                } else {
+                    None
+                };
 
                 let div_intv = (0_u32, (nominal_size / 64) as u32);
                 let len = div_intv.1 - div_intv.0;
@@ -2454,8 +2448,10 @@ fn collect_updates(
                             region_end: end,
                             mirror: data.mirror.clone(),
                             wait_until: 0,
-                            read_buf: ReadDmabufResult::Shm(Vec::from(
-                                &copied[start as usize..end as usize],
+                            read_buf: ReadDmabufResult::Shm((
+                                copied.as_ref().unwrap().clone(),
+                                usize::try_from(start).unwrap(),
+                                usize::try_from(end).unwrap(),
                             )),
                         }),
                     };
@@ -2476,12 +2472,28 @@ fn collect_updates(
                     };
                 }
             } else {
+                let copied = if let DmabufImpl::Gbm(ref mut gbm_buf) = data.buf {
+                    /* Copy out entire contents of buffer immediately and synchronously, to avoid
+                     * running into possible threading issues with libgbm. */
+                    let mut damage = Vec::from(damaged_intervals);
+                    if let Some(trailing) = damage.last_mut() {
+                        trailing.1 = trailing.1.min(nominal_size);
+                    }
+                    let copy_size = damage.iter().map(|intv| intv.1 - intv.0).sum();
+                    let mut v = AlignedArray::new(copy_size);
+                    gbm_buf.copy_from_dmabuf(data.view_row_stride, v.get_mut(), &damage[..])?;
+                    Some(Arc::new(v))
+                } else {
+                    None
+                };
+
                 // Then make diff tasks that copy the _bound_ of the slice ,
                 // and run the diff routine inside it (against the mirror)
                 // via diff_two
                 let (trail_len, parts) = split_damage(damaged_intervals, nominal_size);
                 let nparts = parts.len();
 
+                let mut output_copy_start = 0;
                 for (i, output) in parts.into_iter().enumerate() {
                     /* Note: this uses the property that the intervals are disjoint and provided
                      * in ascending order */
@@ -2500,6 +2512,11 @@ fn collect_updates(
                     } else {
                         0
                     };
+                    let part_src_len = trailing as usize
+                        + output
+                            .iter()
+                            .map(|intv| (intv.1 - intv.0) as usize)
+                            .sum::<usize>();
 
                     let t = match data.buf {
                         DmabufImpl::Vulkan(ref vulk_buf) => {
@@ -2523,9 +2540,25 @@ fn collect_updates(
                                 },
                             })
                         }
-                        DmabufImpl::Gbm(_) => todo!(),
+                        DmabufImpl::Gbm(_) => WorkTask::DiffDmabuf2(DiffDmabufTask2 {
+                            rid: sfd.remote_id,
+                            compression,
+                            region,
+                            intervals: output,
+                            trailing,
+                            wait_until: 0,
+                            read_buf: ReadDmabufResult::Shm((
+                                copied.as_ref().unwrap().clone(),
+                                output_copy_start,
+                                output_copy_start + part_src_len,
+                            )),
+                            mirror: data.mirror.as_ref().unwrap().clone(),
+                            nominal_size,
+                        }),
                     };
                     way_msg_output.expected_recvd_msgs += 1;
+
+                    output_copy_start += part_src_len;
 
                     let mut g = tasksys.tasks.lock().unwrap();
                     if must_poll {
@@ -2815,7 +2848,7 @@ fn diff_dmabuf_inner(task: &DiffDmabufTask2, dst: &mut [u8]) -> Result<(u32, u32
             buf.prepare_read()?;
             buf.get_read_view().data
         }
-        ReadDmabufResult::Shm(ref v) => &v[..],
+        ReadDmabufResult::Shm((ref v, start, end)) => &v.get()[start..end],
     };
 
     let mut dst_view = dst;
@@ -2927,8 +2960,8 @@ fn run_diff_dmabuf_task(
         pool,
         &segments[..],
         task.view_row_stride,
-        &task.acquires.explicit[..],
-        task.acquires.implicit.as_slice(),
+        task.acquires.explicit,
+        task.acquires.implicit,
     )?;
     let pt = handle.get_timeline_point();
     cache.copy_ops.push(handle);
@@ -3078,8 +3111,8 @@ fn run_fill_dmabuf_task(
         pool,
         &[(0, task.region_start, task.region_end)],
         task.view_row_stride,
-        &task.acquires.explicit[..],
-        task.acquires.implicit.as_slice(),
+        task.acquires.explicit,
+        task.acquires.implicit,
     )?;
     let pt = handle.get_timeline_point();
     cache.copy_ops.push(handle);
@@ -3102,7 +3135,7 @@ fn run_dmabuf_fill_task_2(task: FillDmabufTask2, cache: &mut ThreadCache) -> Tas
             buf.prepare_read()?;
             buf.get_read_view().data
         }
-        ReadDmabufResult::Shm(ref v) => &v[..],
+        ReadDmabufResult::Shm((ref v, start, end)) => &v.get()[start..end],
     };
 
     // TODO: parallelizable sub tasks, after 'prepare_read' is done: compress staging buffer (critical path),
@@ -3240,6 +3273,23 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                 let (region_start, region_end) =
                     compute_diff_span(reread_view.data, ntrailing as usize, task.file_size)?;
 
+                if region_end > target.dst.nominal_size(target.view_row_stride) {
+                    return Err(tag!(
+                        "Diff region too long, end {} > {}",
+                        region_end,
+                        target.dst.nominal_size(target.view_row_stride)
+                    ));
+                }
+                if let Some(mirror) = &target.mirror {
+                    if region_end > mirror.len() {
+                        return Err(tag!(
+                            "Diff region too long, end {} > {}",
+                            region_end,
+                            mirror.len()
+                        ));
+                    }
+                }
+
                 let mut misaligned: bool = false;
                 let bpp = target.dst.get_bpp();
 
@@ -3277,7 +3327,7 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                         pool,
                         &segments[..],
                         target.view_row_stride,
-                        &[],
+                        Vec::new(),
                     )?;
                     let copy_id = copy_handle.get_timeline_point();
                     /* Store copy handle immediately to avoid dropping it early on error return */
@@ -3348,6 +3398,21 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                 let (region_start, region_end) =
                     compute_diff_span(&diff, ntrailing as usize, task.file_size)?;
 
+                if region_end > target.target.mapping.get_u8().len() {
+                    return Err(tag!(
+                        "Diff region too long, end {} > {}",
+                        region_end,
+                        target.target.mapping.get_u8().len()
+                    ));
+                }
+                if !target.skip_mirror && region_end > target.target.mem_mirror.len() {
+                    return Err(tag!(
+                        "Diff region too long, end {} > {}",
+                        region_end,
+                        target.target.mem_mirror.len()
+                    ));
+                }
+
                 Ok(DecompReturn::Shm(ApplyTask {
                     sequence: task.sequence.unwrap(),
                     data: diff,
@@ -3373,6 +3438,14 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                 /* Compute region from diff */
                 let (region_start, region_end) =
                     compute_diff_span(&diff, ntrailing as usize, task.file_size)?;
+
+                if region_end > target.mirror.len() {
+                    return Err(tag!(
+                        "Diff region too long, end {} > {}",
+                        region_end,
+                        target.mirror.len()
+                    ));
+                }
 
                 Ok(DecompReturn::Shm(ApplyTask {
                     sequence: task.sequence.unwrap(),
@@ -3420,7 +3493,7 @@ fn run_decomp_task(task: &DecompTask, cache: &mut ThreadCache) -> Result<DecompR
                         pool,
                         &[(0, region_start as u32, region_end as u32)],
                         target.view_row_stride,
-                        &[],
+                        Vec::new(),
                     )?;
                     let copy_id = copy_handle.get_timeline_point();
                     cache.copy_ops.push(copy_handle);
@@ -3603,7 +3676,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                     pool,
                     &[(0, task.region_start as u32, task.region_end as u32)],
                     d.target.view_row_stride,
-                    &[],
+                    Vec::new(),
                 )?;
 
                 copy_handle
@@ -3647,7 +3720,7 @@ fn run_apply_task(task: &ApplyTask, cache: &mut ThreadCache) -> TaskResult {
                     pool,
                     &[(0, task.region_start as u32, task.region_end as u32)],
                     d.target.view_row_stride,
-                    &[],
+                    Vec::new(),
                 )?;
 
                 /* Update mirror */
@@ -3729,8 +3802,8 @@ fn run_encode_task(task: VideoEncodeTask, cache: &mut ThreadCache) -> TaskResult
     let packet = start_dmavid_encode(
         &task.state,
         pool,
-        &task.acquires.explicit[..],
-        task.acquires.implicit.as_slice(),
+        task.acquires.explicit,
+        task.acquires.implicit,
     )?;
 
     let npadding = align4(packet.len()) - packet.len();
@@ -4064,7 +4137,7 @@ fn process_wayland_1(
             &mut way_msg.output,
             comp,
             tasksys,
-            &glob.opts,
+            glob.opts,
         )?;
         if !keep {
             drop_list.push(*rid);
@@ -5616,8 +5689,6 @@ pub struct Options {
     pub no_gpu: bool,
     /* The drm render node to use (if the Wayland compositor does not specify a specific node) */
     pub drm_node: Option<PathBuf>,
-    /** If nonzero, path to a folder in which all received video streams will be stored */
-    pub debug_store_video: Option<PathBuf>,
     /** If true, make vulkan initialization fail so that gbm fallback will be tried if available */
     pub test_skip_vulkan: bool,
     /** If true, assume the platform does not support timeline semaphore importing/exporting */
@@ -5706,7 +5777,7 @@ pub fn main_interface_loop(
         presentation_clock: None,
         advertised_modifiers: BTreeMap::new(),
         screencopy_restrictions: BTreeMap::new(),
-        opts: (*opts).clone(), // todo: reference opts instead?
+        opts,
         wire_version: init_wire_version,
         has_first_message: false,
         has_received_close: false,

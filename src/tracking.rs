@@ -204,7 +204,7 @@ struct ObjExtImageCopyCaptureSession {
     dmabuf_device: Option<u64>,
     dmabuf_formats: Vec<(u32, Vec<u64>)>,
     /* The sorted list of format/modifier pairs from the last batch of buffer constraint events */
-    last_format_mod_list: Vec<(u32, u64)>,
+    last_format_mod_list: Option<Arc<Vec<(u32, u64)>>>,
     frame_list: Vec<ObjId>, /* At most one frame _should_ exist at a time */
 }
 
@@ -216,8 +216,9 @@ struct ObjExtImageCopyCaptureFrame {
     /** This is reset to None when the parent session is destroyed. */
     capture_session: Option<ObjId>,
 
-    /** If the parent session is destroyed, retain the last list of suppported modifiers here. */
-    supported_modifiers: Vec<(u32, u64)>,
+    /** If the parent session is destroyed, retain the last list of suppported modifiers,
+     * here, if there were any. */
+    supported_modifiers: Option<Arc<Vec<(u32, u64)>>>,
 }
 
 /** Additional information for zwlr_gamma_control_v1 */
@@ -2647,6 +2648,16 @@ pub fn process_way_msg(
                     + length_req_zwp_linux_buffer_params_v1_create_immed();
                     check_space!(estimated_msg_len, params.planes.len(), remaining_space);
 
+                    let wayl_format = drm_to_wayland(drm_format);
+                    // TODO: this will need to change for multiplanar or packed formats
+                    let Some(layout) = get_shm_format_layout(wayl_format) else {
+                        return Err(tag!("Format without known bpp {}", drm_format));
+                    };
+
+                    if params.planes.is_empty() {
+                        return Err(tag!("Trying to create dmabuf without any planes"));
+                    }
+
                     let mut planes = Vec::new();
                     std::mem::swap(&mut params.planes, &mut planes);
 
@@ -2655,7 +2666,7 @@ pub fn process_way_msg(
                         height,
                         drm_format,
                         planes,
-                        &glob.opts,
+                        glob.opts,
                         &glob.dmabuf_device,
                         &mut glob.max_local_id,
                         &mut glob.map,
@@ -2670,9 +2681,7 @@ pub fn process_way_msg(
                      * older Waypipe will do this, and newer will ignore it. */
                     let (mod_hi, mod_lo) = split_u64(mod_linear);
 
-                    let wayl_format = drm_to_wayland(drm_format);
-                    // TODO: this will need to change for multiplanar or packed formats
-                    let bpp = get_shm_format_layout(wayl_format).unwrap().planes[0].bpt;
+                    let bpp = layout.planes[0].bpt;
 
                     write_req_zwp_linux_buffer_params_v1_add(
                         dst,
@@ -2770,6 +2779,15 @@ pub fn process_way_msg(
                     + length_req_zwp_linux_buffer_params_v1_create_immed();
                     check_space!(estimated_msg_len, params.planes.len(), remaining_space);
 
+                    let wayl_format = drm_to_wayland(drm_format);
+                    // TODO: update for multiplanar/complicated pixel formats
+                    let Some(layout) = get_shm_format_layout(wayl_format) else {
+                        return Err(tag!("Format without known bpp {}", drm_format));
+                    };
+                    if params.planes.is_empty() {
+                        return Err(tag!("Trying to create dmabuf without any planes"));
+                    }
+
                     let mut planes = Vec::new();
                     std::mem::swap(&mut params.planes, &mut planes);
 
@@ -2778,7 +2796,7 @@ pub fn process_way_msg(
                         height,
                         drm_format,
                         planes,
-                        &glob.opts,
+                        glob.opts,
                         &glob.dmabuf_device,
                         &mut glob.max_local_id,
                         &mut glob.map,
@@ -2793,9 +2811,7 @@ pub fn process_way_msg(
                      * older Waypipe will do this, and newer will ignore it. */
                     let (mod_hi, mod_lo) = split_u64(mod_linear);
 
-                    let wayl_format = drm_to_wayland(drm_format);
-                    // TODO: update for multiplanar/complicated pixel formats
-                    let bpp = get_shm_format_layout(wayl_format).unwrap().planes[0].bpt;
+                    let bpp = layout.planes[0].bpt;
 
                     write_req_zwp_linux_buffer_params_v1_add(
                         dst,
@@ -2970,7 +2986,7 @@ pub fn process_way_msg(
             feedback.main_device = Some(main_device);
 
             if glob.on_display_side && matches!(glob.dmabuf_device, DmabufDevice::VulkanSetup(_)) {
-                complete_dmabuf_setup(&glob.opts, Some(main_device), &mut glob.dmabuf_device)?;
+                complete_dmabuf_setup(glob.opts, Some(main_device), &mut glob.dmabuf_device)?;
             }
 
             Ok(ProcMsg::Done)
@@ -3419,7 +3435,7 @@ pub fn process_way_msg(
                         ObjExtImageCopyCaptureSession {
                             dmabuf_device: None,
                             dmabuf_formats: Vec::new(),
-                            last_format_mod_list: Vec::new(),
+                            last_format_mod_list: None,
                             frame_list: Vec::new(),
                         },
                     )),
@@ -3444,7 +3460,7 @@ pub fn process_way_msg(
                         ObjExtImageCopyCaptureSession {
                             dmabuf_device: None,
                             dmabuf_formats: Vec::new(),
-                            last_format_mod_list: Vec::new(),
+                            last_format_mod_list: None,
                             frame_list: Vec::new(),
                         },
                     )),
@@ -3532,10 +3548,10 @@ pub fn process_way_msg(
 
                 match glob.dmabuf_device {
                     DmabufDevice::Unknown => {
-                        glob.dmabuf_device = try_setup_dmabuf_instance_full(&glob.opts, dev)?;
+                        glob.dmabuf_device = try_setup_dmabuf_instance_full(glob.opts, dev)?;
                     }
                     DmabufDevice::VulkanSetup(_) => {
-                        complete_dmabuf_setup(&glob.opts, dev, &mut glob.dmabuf_device)?;
+                        complete_dmabuf_setup(glob.opts, dev, &mut glob.dmabuf_device)?;
                     }
                     _ => (),
                 }
@@ -3620,7 +3636,7 @@ pub fn process_way_msg(
                     }
                 }
                 format_mod_list.sort_unstable();
-                session.last_format_mod_list = format_mod_list;
+                session.last_format_mod_list = Some(Arc::new(format_mod_list));
 
                 if glob.on_display_side {
                     for (fmt, mods) in session.dmabuf_formats.iter() {
@@ -3628,7 +3644,7 @@ pub fn process_way_msg(
                     }
                 }
             } else {
-                session.last_format_mod_list = Vec::new();
+                session.last_format_mod_list = None;
             }
             write_evt_ext_image_copy_capture_session_v1_done(dst, object_id);
 
@@ -3852,16 +3868,21 @@ pub fn process_way_msg(
                 };
 
                 if let Some(pair) = fmtmod {
-                    let err = if let Some(session_id) = frame.capture_session {
+                    let modifiers = if let Some(session_id) = frame.capture_session {
                         let object = glob.objects.get_mut(&session_id).unwrap();
                         let WpExtra::ExtImageCopyCaptureSession(ref session) = object.extra else {
                             return Err(tag!("Object produced through unexpected method, missing associated state"));
                         };
-                        session.last_format_mod_list.binary_search(&pair).is_err()
+                        &session.last_format_mod_list
                     } else {
-                        frame.supported_modifiers.binary_search(&pair).is_err()
+                        &frame.supported_modifiers
                     };
-                    if err {
+                    if modifiers
+                        .as_ref()
+                        .map_or(&[] as &[(u32, u64)], |l| l.as_slice())
+                        .binary_search(&pair)
+                        .is_err()
+                    {
                         error!("A wl_buffer Waypipe created with (format, modifier) = (0x{:08x},0x{:016x}) \
                             is being submitted to ext_image_copy_capture_frame_v1#{}, whose parent ext_image_copy_capture_session_v1's \
                             most recent update did not include the (format, modifier) combination. This may be a known Waypipe issue.",
@@ -4243,7 +4264,7 @@ pub fn process_way_msg(
                                 /* Pick best device */
                                 None
                             };
-                            glob.dmabuf_device = try_setup_dmabuf_instance_light(&glob.opts, dev)?;
+                            glob.dmabuf_device = try_setup_dmabuf_instance_light(glob.opts, dev)?;
                             assert!(!matches!(glob.dmabuf_device, DmabufDevice::Unknown));
                         }
                     }
@@ -4375,13 +4396,13 @@ pub fn process_way_msg(
                     if light_setup {
                         /* In this case, device will be provided later through dmabuf-feedback
                          * main_device event */
-                        glob.dmabuf_device = try_setup_dmabuf_instance_light(&glob.opts, dev)?;
+                        glob.dmabuf_device = try_setup_dmabuf_instance_light(glob.opts, dev)?;
                     } else {
                         debug!(
                             "Client bound zwp_linux_dmabuf_v1 at version {} older than 4, using best-or-specified drm node",
                             version
                         );
-                        glob.dmabuf_device = try_setup_dmabuf_instance_full(&glob.opts, dev)?;
+                        glob.dmabuf_device = try_setup_dmabuf_instance_full(glob.opts, dev)?;
                     }
                     assert!(!matches!(glob.dmabuf_device, DmabufDevice::Unknown));
                 }
@@ -4391,7 +4412,7 @@ pub fn process_way_msg(
                     } else {
                         None
                     };
-                    complete_dmabuf_setup(&glob.opts, dev, &mut glob.dmabuf_device)?;
+                    complete_dmabuf_setup(glob.opts, dev, &mut glob.dmabuf_device)?;
                 }
                 if matches!(glob.dmabuf_device, DmabufDevice::Unavailable) {
                     return Err(tag!("Failed to set up a device to handle DMABUFS"));

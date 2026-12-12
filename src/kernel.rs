@@ -252,11 +252,13 @@ unsafe fn construct_diff_segment_two_avx2(
                 let merged_mask = _mm256_movemask_epi8(merged) as u32;
                 let part1 = 0b00110011001100110011001100110011;
                 let part2 = !part1;
-                let new_mask =
-                    (((merged_mask & part1) as u64) << 32) | (merged_mask & part2) as u64;
+                let m1 = (merged_mask & part1) | ((merged_mask & part1) << 2);
+                let m2 = (merged_mask & part2) | ((merged_mask & part2) >> 2);
+                let new_mask = ((m1 as u64) << 32) | m2 as u64;
+
                 let ncom = (_tzcnt_u64(!new_mask) >> 2) as usize;
                 trailing_unchanged = (_lzcnt_u64(!new_mask) >> 2) as usize;
-                // */
+
                 _mm256_store_si256(reference.as_mut_ptr().add(64 * i) as *mut _, t1);
                 _mm256_store_si256(reference.as_mut_ptr().add(64 * i + 32) as *mut _, t2);
 
@@ -269,7 +271,7 @@ unsafe fn construct_diff_segment_two_avx2(
                 let estoremask = _mm256_cvtepi8_epi64(halfsize);
                 _mm256_maskstore_epi32(
                     /* the overwritten portion gets masked out, but can technically cover _before_ the diff array start. alternatively use _mm256_permutevar8x32_epi32 */
-                    diff.as_mut_ptr().sub(block_shift * 4) as *mut _,
+                    diff.as_mut_ptr().wrapping_sub(block_shift * 4) as *mut _,
                     estoremask,
                     if ncom < 8 { t1 } else { t2 },
                 );
@@ -670,38 +672,34 @@ pub fn apply_diff_one(
     /* Starting point in the mapping of the mirror */
     mir_start: usize,
     mirror: &mut [u8],
-) -> Result<(), String> {
-    assert!((diff.len() - ntrailing) % 4 == 0);
-    let mlen = mirror.len();
-    let nblocks = (diff.len() - ntrailing) / 4;
+) -> Result<(), &'static str> {
+    assert!(diff.len() >= ntrailing);
 
-    // todo: check that diff() is 4-aligned
-    let buf_end = mir_start + mlen;
-    let mut pos: usize = 0;
-    while pos < 4 * nblocks {
-        // todo: out of bounds read?
-        let start = u32::from_le_bytes(diff[pos..pos + 4].try_into().unwrap()) as usize;
-        let end = u32::from_le_bytes(diff[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        if end <= start || end > buf_end || pos + 4 * (end - start) > 4 * nblocks {
-            return Err(tag!(
-                "copy interval invalid: pos {} segment [{},{}) mirror range [{},{}) remaining {}",
-                pos,
-                start,
-                end,
-                mir_start / 4,
-                buf_end / 4,
-                nblocks - pos / 4
-            ));
+    let (mut diff_main, trailing) = diff.split_at(diff.len() - ntrailing);
+    assert!(diff_main.len() % 4 == 0);
+
+    let mlen = mirror.len();
+    let mir_end = mirror.len().checked_add(mir_start).unwrap();
+
+    while !diff_main.is_empty() {
+        let Some((header, diff_end)) = diff_main.split_first_chunk::<8>() else {
+            return Err("Incomplete copy interval header");
+        };
+        let span_start = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let span_end = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        if span_end <= span_start || span_end - span_start > diff_end.len() / 4 {
+            return Err("Copy interval invalid");
         }
-        pos += 8;
-        mirror[(start * 4 - mir_start)..(end * 4 - mir_start)]
-            .copy_from_slice(&diff[pos..pos + 4 * (end - start)]);
-        pos += (end - start) * 4;
+        let (copy, diff_end) = diff_end.split_at(4 * (span_end - span_start));
+        diff_main = diff_end;
+
+        assert!(span_start >= mir_start / 4 && span_end <= mir_end / 4);
+        mirror[(span_start * 4 - mir_start)..(span_end * 4 - mir_start)].copy_from_slice(copy);
     }
 
-    if ntrailing > 0 {
+    if !trailing.is_empty() {
         let offset = mlen - ntrailing;
-        mirror[offset..].copy_from_slice(&diff[nblocks * 4..nblocks * 4 + ntrailing]);
+        mirror[offset..].copy_from_slice(trailing);
     }
 
     Ok(())
@@ -716,35 +714,44 @@ pub fn apply_diff(
     mirror: &mut [u8],
 ) -> Result<(), &'static str> {
     let target = &fd.get_u32();
-    assert!((diff.len() - ntrailing) % 4 == 0);
-    let nblocks = (diff.len() - ntrailing) / 4;
+    assert!(diff.len() >= ntrailing);
 
-    let buf_end = target.len();
-    let mut pos: usize = 0;
-    while pos < 4 * nblocks {
-        let start = u32::from_le_bytes(diff[pos..pos + 4].try_into().unwrap()) as usize;
-        let end = u32::from_le_bytes(diff[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        if end <= start || end > buf_end || pos + 8 + 4 * (end - start) > 4 * nblocks {
+    let (mut diff_main, trailing) = diff.split_at(diff.len() - ntrailing);
+    assert!(diff_main.len() % 4 == 0);
+
+    let buf_end = 4 * target.len();
+    let mir_end = mirror.len().checked_add(mir_start).unwrap();
+    let dst_end = buf_end.min(mir_end);
+
+    while !diff_main.is_empty() {
+        let Some((header, diff_end)) = diff_main.split_first_chunk::<8>() else {
+            return Err("Incomplete copy interval header");
+        };
+        let span_start = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let span_end = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        if span_end <= span_start || span_end - span_start > diff_end.len() / 4 {
             return Err("Copy interval invalid");
         }
-        pos += 8;
-        mirror[(start * 4 - mir_start)..(end * 4 - mir_start)]
-            .copy_from_slice(&diff[pos..pos + 4 * (end - start)]);
-        for i in 0..(end - start) {
-            target[i + start].store(
-                u32::from_le_bytes(diff[(pos + 4 * i)..(pos + 4 * (i + 1))].try_into().unwrap()),
+        let (copy, diff_end) = diff_end.split_at(4 * (span_end - span_start));
+        diff_main = diff_end;
+
+        assert!(span_start >= mir_start / 4 && span_end <= dst_end / 4);
+        mirror[(span_start * 4 - mir_start)..(span_end * 4 - mir_start)].copy_from_slice(copy);
+        for i in 0..(span_end - span_start) {
+            target[i + span_start].store(
+                u32::from_le_bytes(copy[4 * i..4 * (i + 1)].try_into().unwrap()),
                 Ordering::Relaxed,
             );
         }
-        pos += (end - start) * 4;
     }
 
-    if ntrailing > 0 {
+    if !trailing.is_empty() {
         let byte_level = &fd.get_u8();
+        assert!(byte_level.len() >= ntrailing && mir_end == byte_level.len());
         let offset = byte_level.len() - ntrailing;
         for i in 0..ntrailing {
-            byte_level[offset + i].store(diff[nblocks * 4 + i], Ordering::Relaxed);
-            mirror[offset + i - mir_start] = diff[nblocks * 4 + i];
+            byte_level[offset + i].store(trailing[i], Ordering::Relaxed);
+            mirror[offset + i - mir_start] = trailing[i];
         }
     }
 
@@ -760,25 +767,33 @@ pub fn compute_diff_span(
     let mut start = buf_len;
     let mut end = 0;
 
-    assert!((diff.len() - ntrailing) % 4 == 0);
-    let nblocks = (diff.len() - ntrailing) / 4;
+    assert!(diff.len() >= ntrailing);
+    let mut diff_main = &diff[..diff.len() - ntrailing];
+    assert!(diff_main.len() % 4 == 0);
+
+    let nblocks = diff_main.len() / 4;
     if nblocks == 0 {
         if ntrailing == 0 {
             return Err("computed diff span on empty diff");
         } else {
+            assert!(buf_len >= ntrailing);
             return Ok((buf_len - ntrailing, buf_len));
         }
     }
 
-    let mut pos = 0;
-    while pos < 4 * nblocks {
-        // todo: error on out of bounds read?
-        let span_start = u32::from_le_bytes(diff[pos..pos + 4].try_into().unwrap()) as usize;
-        let span_end = u32::from_le_bytes(diff[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        pos += 8;
-        pos += (span_end - span_start) * 4;
+    while !diff_main.is_empty() {
+        let Some((header, diff_end)) = diff_main.split_first_chunk::<8>() else {
+            return Err("Incomplete copy interval header");
+        };
+        let span_start = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let span_end = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        if span_end <= span_start || span_end - span_start > diff_end.len() / 4 {
+            return Err("Copy interval invalid");
+        }
         start = std::cmp::min(start, span_start);
         end = std::cmp::max(end, span_end);
+
+        diff_main = &diff_end[4 * (span_end - span_start)..];
     }
 
     assert!(start < end);
@@ -824,7 +839,7 @@ fn test_buffer_replication() {
 fn test_memory_replication() {
     use crate::util::AlignedArray;
 
-    fn test_pattern(name: &str, diff_start_pos: usize, fill: &dyn Fn(&mut [u8])) {
+    fn test_pattern(name: &str, diff_start_pos: usize, fill: &dyn Fn(&mut [u8])) -> u32 {
         let size = 4096;
         let mut mem_arr = AlignedArray::new(size);
         let mut reference_arr = AlignedArray::new(size);
@@ -843,9 +858,14 @@ fn test_memory_replication() {
 
         let start = std::time::Instant::now();
 
-        let mut diff = vec![0; size + 16];
+        let mut diff_ext = vec![0; size + 80];
+        for (i, x) in diff_ext.iter_mut().enumerate() {
+            *x = i as u8;
+        }
+        let diff = &mut diff_ext[32..size + 48];
+
         let diff_len = construct_diff_segment_two(
-            &mut diff,
+            diff,
             &mem[diff_start_pos..],
             &mut reference[diff_start_pos..],
             diff_start_pos as u32,
@@ -872,6 +892,14 @@ fn test_memory_replication() {
         assert!(copy[diff_start_pos..] == mem[diff_start_pos..]);
         /* Check that reference was updated */
         assert!(reference[diff_start_pos..] == mem[diff_start_pos..]);
+        /* Check for no out of bounds changes (undefined behavior, but this check
+         * is unlikely to be optimized away). */
+        assert!(std::hint::black_box(diff_ext)
+            .iter_mut()
+            .enumerate()
+            .all(|(i, x)| *x == i as u8 || (i >= 32 && i < size + 48)));
+
+        diff_len
     }
 
     test_pattern("no change", 1024, &|_| ());
@@ -898,7 +926,9 @@ fn test_memory_replication() {
         x[1421..2000].fill(1);
     });
 
-    for osc in [1, 7, 63, 64, 65, 127, 128, 129, 255, 256, 257] {
+    for osc in [
+        1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+    ] {
         let s = format!("alternating {}, with gap", osc);
         test_pattern(&s, 64, &|x| {
             for i in 0..x.len() / (2 * osc) {
@@ -910,5 +940,12 @@ fn test_memory_replication() {
     }
     test_pattern("short start", 0, &|x| {
         x[0..4].fill(1);
+    });
+
+    test_pattern("isolated changes", 0, &|x| {
+        for i in 0..x.len().div_ceil(256) - 1 {
+            let (a, b) = ((i * 33) % 64, (i * 17) % 64);
+            x[256 * i + a.min(b)..256 * i + b.max(a)].fill(0xff);
+        }
     });
 }

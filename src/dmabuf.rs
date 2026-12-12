@@ -207,6 +207,11 @@ pub struct VulkanCopyHandle {
     cb: vk::CommandBuffer,
     // on the queue's timeline semaphore
     completion_time_point: u64,
+
+    /* semaphores need to be kept alive until their associated work is done*/
+    _wait_semaphores: Vec<(Arc<VulkanTimelineSemaphore>, u64)>,
+    /* only this copy operation should wait for the binary semaphore */
+    _wait_binary_semaphore: Option<VulkanBinarySemaphore>,
 }
 
 impl Drop for VulkanInstance {
@@ -1438,11 +1443,16 @@ pub fn setup_vulkan_device_base(
                 return Err(tag!("No video decode queue available"));
             }
 
-            let mut all_queues = vid_queues;
-            all_queues.insert(0, queue_family);
-            all_queues.insert(0, gt);
-            all_queues.sort_unstable();
-            all_queues.dedup();
+            let mut all_queues = vec![queue_family];
+            if gt != queue_family {
+                all_queues.push(gt);
+            }
+            for queue in vid_queues {
+                if queue != queue_family && queue != gt {
+                    all_queues.push(queue);
+                }
+            }
+
             all_queues
         } else {
             vec![queue_family]
@@ -2811,8 +2821,8 @@ pub fn start_copy_segments_from_dmabuf(
     pool: &Arc<VulkanCommandPool>,
     segments: &[(u32, u32, u32)],
     view_row_length: Option<u32>,
-    wait_semaphores: &[(Arc<VulkanTimelineSemaphore>, u64)],
-    wait_binary_semaphores: &[VulkanBinarySemaphore],
+    wait_semaphores: Vec<(Arc<VulkanTimelineSemaphore>, u64)>,
+    wait_binary_semaphore: Option<VulkanBinarySemaphore>,
 ) -> Result<VulkanCopyHandle, String> {
     // TODO: validate that buffer/dmabuf regions affected are not being used by any other transfer
     // (otherwise callers risk unsoundness)
@@ -2922,7 +2932,7 @@ pub fn start_copy_segments_from_dmabuf(
         let mut waitv_values: Vec<u64> = wait_semaphores.iter().map(|x| x.1).collect();
         let mut waitv_semaphores: Vec<vk::Semaphore> =
             wait_semaphores.iter().map(|x| x.0.semaphore).collect();
-        for bs in wait_binary_semaphores {
+        if let Some(bs) = &wait_binary_semaphore {
             /* Wait values for non-timeline semaphores are ignored */
             waitv_values.push(u64::MAX);
             waitv_semaphores.push(bs.semaphore);
@@ -2958,6 +2968,8 @@ pub fn start_copy_segments_from_dmabuf(
             pool: pool.clone(),
             cb,
             completion_time_point,
+            _wait_semaphores: wait_semaphores,
+            _wait_binary_semaphore: wait_binary_semaphore,
         })
     }
 }
@@ -3016,6 +3028,16 @@ fn make_copy_regions(
             start,
             end,
             row_length
+        );
+        assert!(
+            end_row < img.height,
+            "overly long interval [{},{}), final row {}, at row length {} and image {}x{}",
+            start,
+            end,
+            end_row,
+            row_length,
+            img.width,
+            img.height
         );
         let mut start_pos = (start % row_length) / ubpp;
         let mut end_pos = 1 + ((end - 1) % row_length) / ubpp;
@@ -3113,7 +3135,7 @@ pub fn start_copy_segments_onto_dmabuf(
     pool: &Arc<VulkanCommandPool>,
     segments: &[(u32, u32, u32)],
     view_row_length: Option<u32>,
-    wait_semaphores: &[(Arc<VulkanTimelineSemaphore>, u64)],
+    wait_semaphores: Vec<(Arc<VulkanTimelineSemaphore>, u64)>,
 ) -> Result<VulkanCopyHandle, String> {
     let vulk: &VulkanDevice = &img.vulk;
     let format_info = get_vulkan_info(img.vk_format);
@@ -3248,6 +3270,8 @@ pub fn start_copy_segments_onto_dmabuf(
             pool: pool.clone(),
             cb,
             completion_time_point,
+            _wait_semaphores: wait_semaphores,
+            _wait_binary_semaphore: None,
         })
     }
 }
@@ -3586,7 +3610,7 @@ pub fn copy_onto_dmabuf(
             &pool,
             &[(0, 0, nom_len as u32)],
             None,
-            &[],
+            Vec::new(),
         )?;
         handle.wait_until_done()?;
         drop(handle);
@@ -3611,8 +3635,8 @@ pub fn copy_from_dmabuf(
         &pool,
         &[(0, 0, buf.nominal_size(None) as u32)],
         None,
-        &[],
-        &[],
+        Vec::new(),
+        None,
     )?;
     handle.wait_until_done()?;
     drop(handle);
@@ -3768,7 +3792,7 @@ pub const DRM_FORMATS: &[u32] = &[
     WlShmFormat::P030 as u32,
 ];
 
-/* Creating a Vulkan instance or connecting ffmpeg to it should be thread safe (safe to
+/** Creating a Vulkan instance or connecting ffmpeg to it should be thread safe (safe to
  * run in multiple test threads), but in practice there may be memory corruption visible
  * every few hundred runs. This should not be a problem in practice for Waypipe since
  * setup_vulkan() is only called once; but could make tests flaky. */

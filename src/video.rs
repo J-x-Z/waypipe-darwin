@@ -188,6 +188,7 @@ unsafe impl Send for VideoDecodeInner {}
  * is the owner's responsibility.
  */
 struct VideoHWStagingImages {
+    main_size: (u32, u32),
     plane_memories: [vk::DeviceMemory; 2],
     plane_images: [vk::Image; 2],
     plane_image_views: [vk::ImageView; 2],
@@ -276,7 +277,8 @@ impl Drop for VideoEncodeState {
 }
 
 impl VulkanDecodeOpHandle {
-    /* Not recommended in general -- blocks the thread. Returns true if point reached. */
+    /** Test helper. Not recommended in general -- blocks the thread.
+     * Returns true if point reached. */
     #[cfg(test)]
     pub fn wait_until_done(self: &VulkanDecodeOpHandle) -> Result<(), String> {
         self.decode
@@ -302,8 +304,11 @@ unsafe fn strlen(s: *const c_char) -> usize {
 
 fn av_strerror<'a>(bindings: &ffmpeg, err_buf: &'a mut [u8], ret: c_int) -> &'a str {
     unsafe {
-        // SAFETY: av_strerror null-terminates, sizeof(u8) = sizeof(char), todo
-        if bindings.av_strerror(ret, err_buf.as_mut_ptr() as *mut c_char, err_buf.len()) == 0 {
+        // SAFETY:
+        // - av_strerror only writes within the input buffer and does not
+        //   retain a reference to it
+        // - u8 and c_char are plain data of the same size/alignment
+        if bindings.av_strerror(ret, err_buf.as_mut_ptr().cast::<c_char>(), err_buf.len()) == 0 {
             std::str::from_utf8(&err_buf[..err_buf.iter().position(|x| *x == 0).unwrap()]).unwrap()
         } else {
             "unknown error"
@@ -512,7 +517,7 @@ fn set_context_extensions(
                     bindings.av_free(dev_exts.add(j) as _);
                 }
                 for j in 0..instance_exts.len() {
-                    bindings.av_free(dev_exts.add(j) as _);
+                    bindings.av_free(inst_exts.add(j) as _);
                 }
                 bindings.av_free(inst_exts as _);
                 bindings.av_free(dev_exts as _);
@@ -661,8 +666,6 @@ pub unsafe fn setup_video(
 
         set_context_extensions(&lib, ctx, device_exts, instance_exts)?;
 
-        /* Note: the queue_family_indices are deprecated and will be replaced
-         * by `.qf`/`.nb_qf` */
         for (i, (flags, codec_ops, index, nbound)) in queue_info.iter().enumerate() {
             let Some(qf) = ctx.qf.get_mut(i) else {
                 continue;
@@ -677,13 +680,15 @@ pub unsafe fn setup_video(
         av_hwdevice_ctx_init(&lib, device_ref)?;
 
         // For vulkan, hwconfig currently ignored
-        let hwframes_constraints =
+        let mut hwframes_constraints =
             lib.av_hwdevice_get_hwframe_constraints(device_ref, std::ptr::null_mut());
-
-        // NOTE: these are all formats supported by Vulkan; must constrain with decoding details...
-        let _hw_fmtlist = (*hwframes_constraints).valid_hw_formats;
-        let _sw_fmtlist = (*hwframes_constraints).valid_sw_formats;
-        /* TODO: hwframes_constraints only gives Vulkan limitations; decoder may have other limits (like <= 4096 wide), as seen by trace output */
+        if !hwframes_constraints.is_null() {
+            // NOTE: these are all formats supported by Vulkan; must constrain with decoding details...
+            let _hw_fmtlist = (*hwframes_constraints).valid_hw_formats;
+            let _sw_fmtlist = (*hwframes_constraints).valid_sw_formats;
+            /* TODO: hwframes_constraints only gives Vulkan limitations; decoder may have other limits (like <= 4096 wide), as seen by trace output */
+            lib.av_hwframe_constraints_free(&mut hwframes_constraints);
+        }
 
         device_ref
     } else {
@@ -962,6 +967,28 @@ fn create_staging_images(
     let mut plane_memories = [vk::DeviceMemory::null(); 2];
     let mut plane_image_views = [vk::ImageView::null(); 2];
 
+    let cleanup = |plane_image_views: [vk::ImageView; 2],
+                   plane_images: [vk::Image; 2],
+                   plane_memories: [vk::DeviceMemory; 2]| {
+        unsafe {
+            for view in plane_image_views {
+                if !view.is_null() {
+                    vulk.dev.destroy_image_view(view, None);
+                }
+            }
+            for img in plane_images {
+                if !img.is_null() {
+                    vulk.dev.destroy_image(img, None);
+                }
+            }
+            for mem in plane_memories {
+                if !mem.is_null() {
+                    vulk.dev.free_memory(mem, None);
+                }
+            }
+        }
+    };
+
     unsafe {
         for plane in 0..=1 {
             let image_info = vk::ImageCreateInfo::default()
@@ -985,12 +1012,19 @@ fn create_staging_images(
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
 
-            let image = vulk
-                .dev
-                .create_image(&image_info, None)
-                .map_err(|x| tag!("Failed to create Vulkan image: {:?}", x))?;
+            plane_images[plane] = match vulk.dev.create_image(&image_info, None) {
+                Ok(img) => img,
+                Err(x) => {
+                    cleanup(plane_image_views, plane_images, plane_memories);
+                    return Err(tag!(
+                        "Failed to create plane {} Vulkan image: {:?}",
+                        plane,
+                        x
+                    ));
+                }
+            };
 
-            let mem_reqs = vulk.dev.get_image_memory_requirements(image);
+            let mem_reqs = vulk.dev.get_image_memory_requirements(plane_images[plane]);
 
             assert!(mem_reqs.memory_type_bits != 0);
             let mem_index = mem_reqs.memory_type_bits.trailing_zeros();
@@ -998,18 +1032,29 @@ fn create_staging_images(
             let alloc_info = vk::MemoryAllocateInfo::default()
                 .allocation_size(mem_reqs.size)
                 .memory_type_index(mem_index);
-            let memory = vulk
-                .dev
-                .allocate_memory(&alloc_info, None)
-                .map_err(|x| tag!("Failed to allocate image memory: {:?}", x))?;
+            plane_memories[plane] = match vulk.dev.allocate_memory(&alloc_info, None) {
+                Ok(mem) => mem,
+                Err(x) => {
+                    cleanup(plane_image_views, plane_images, plane_memories);
+                    return Err(tag!(
+                        "Failed to allocate plane {} image memory: {:?}",
+                        plane,
+                        x
+                    ))?;
+                }
+            };
 
-            vulk.dev
-                .bind_image_memory(image, memory, 0)
-                .map_err(|x| tag!("Failed to bind image memory: {:?}", x))?;
+            if let Err(x) =
+                vulk.dev
+                    .bind_image_memory(plane_images[plane], plane_memories[plane], 0)
+            {
+                cleanup(plane_image_views, plane_images, plane_memories);
+                return Err(tag!("Failed to bind plane {} image memory: {:?}", plane, x))?;
+            }
 
             let image_view_info = vk::ImageViewCreateInfo::default()
                 .flags(vk::ImageViewCreateFlags::empty())
-                .image(image)
+                .image(plane_images[plane])
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(planes[plane].0)
                 .components(vk::ComponentMapping::default().r(vk::ComponentSwizzle::IDENTITY))
@@ -1021,17 +1066,17 @@ fn create_staging_images(
                         .base_array_layer(0)
                         .layer_count(1),
                 );
-            let image_view = vulk
-                .dev
-                .create_image_view(&image_view_info, None)
-                .map_err(|_| "Failed to create plane 1 image view")?;
-
-            plane_images[plane] = image;
-            plane_memories[plane] = memory;
-            plane_image_views[plane] = image_view;
+            plane_image_views[plane] = match vulk.dev.create_image_view(&image_view_info, None) {
+                Ok(mem) => mem,
+                Err(x) => {
+                    cleanup(plane_image_views, plane_images, plane_memories);
+                    return Err(tag!("Failed to create plane {} image view: {:?}", plane, x))?;
+                }
+            };
         }
 
         Ok(VideoHWStagingImages {
+            main_size: (width, height),
             plane_memories,
             plane_images,
             plane_image_views,
@@ -1293,6 +1338,44 @@ pub fn supports_video_format(
     }
 }
 
+struct FrameLock<'a> {
+    avvulk: *mut AVVulkanFramesContext,
+    vkframe: &'a mut AVVkFrame,
+    hwfc_ctx: &'a mut AVHWFramesContext,
+}
+
+impl<'a> FrameLock<'a> {
+    unsafe fn lock(
+        avvulk: *mut AVVulkanFramesContext,
+        hwfc_ctx: &'a mut AVHWFramesContext,
+        vkframe: &'a mut AVVkFrame,
+    ) -> FrameLock<'a> {
+        let s = Self {
+            avvulk,
+            vkframe,
+            hwfc_ctx,
+        };
+
+        let avvulk = s.avvulk.as_mut().unwrap();
+        avvulk.lock_frame.as_ref().unwrap()(s.hwfc_ctx, s.vkframe);
+
+        s
+    }
+
+    fn get_vkframe(&mut self) -> &mut AVVkFrame {
+        self.vkframe
+    }
+}
+
+impl<'a> Drop for FrameLock<'a> {
+    fn drop(&mut self) {
+        unsafe {
+            let avvulk = self.avvulk.as_mut().unwrap();
+            avvulk.unlock_frame.as_ref().unwrap()(self.hwfc_ctx, self.vkframe);
+        }
+    }
+}
+
 /* YUV to RGB conversion matrices. For compatibility with original Waypipe,
  * broadcast-limited output ranges (16-235 & 16-240, not 0-255) are used, and
  * Rec. 601 (where Y = 0.299 R + 0.587 G + 0.114 B, instead of
@@ -1329,16 +1412,27 @@ pub fn start_dmavid_decode_hw(
     };
 
     unsafe {
-        let av_packet = video.bindings.av_packet_alloc();
-        video
+        let mut av_packet = video.bindings.av_packet_alloc();
+        if av_packet.is_null() {
+            return Err(tag!("Failed to allocate container for video packet"));
+        }
+        if video
             .bindings
-            .av_new_packet(av_packet, packet.len().try_into().unwrap());
+            .av_new_packet(av_packet, packet.len().try_into().unwrap())
+            != 0
+        {
+            video.bindings.av_packet_free(&mut av_packet);
+            return Err(tag!("Failed to allocate buffers for video packet"));
+        }
         (*av_packet).data.copy_from(packet.as_ptr(), packet.len());
 
         let dec_inner = state.inner.lock().unwrap();
         avcodec_send_packet(&video.bindings, dec_inner.ctx, av_packet)?;
 
         let frame: *mut AVFrame = video.bindings.av_frame_alloc();
+        if frame.is_null() {
+            return Err(tag!("Failed to allocate frame"));
+        }
 
         // ignoring EAGAIN, since Waypipe's video streaming does one packet, one frame
         avcodec_receive_frame(&video.bindings, dec_inner.ctx, frame)?;
@@ -1347,27 +1441,39 @@ pub fn start_dmavid_decode_hw(
             (*frame).width.try_into().unwrap(),
             (*frame).height.try_into().unwrap(),
         );
-        assert!(frame_width >= state.target.width && frame_height >= state.target.height);
+        assert!(frame_width % 2 == 0 && frame_height % 2 == 0);
+
+        // Permit arbitrary sizes larger than the actual image size, in case
+        // video encoding constraints get relaxed in the future.
+        if frame_width < state.target.width || frame_height < state.target.height {
+            return Err(tag!(
+                "Stream image size {}x{} is too small (< {}x{})",
+                frame_width,
+                frame_height,
+                state.target.width,
+                state.target.height
+            ));
+        }
 
         let hw_fr_ref = (*frame).hw_frames_ctx.as_ref().unwrap();
         let hwfc_ref = hw_fr_ref.data.cast::<AVHWFramesContext>().as_mut().unwrap();
 
-        let avvulk = hwfc_ref
-            .hwctx
-            .cast::<AVVulkanFramesContext>()
-            .as_mut()
-            .unwrap();
+        let avvulk = hwfc_ref.hwctx.cast::<AVVulkanFramesContext>();
         let vkframe = ((*frame).data[0]).cast::<AVVkFrame>().as_mut().unwrap();
 
+        assert!(
+            avvulk.as_ref().unwrap().format[0]
+                == (vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32)
+        );
+
         /* Lock frame while recording command buffer */
-        avvulk.lock_frame.as_ref().unwrap()(hwfc_ref, vkframe);
+        let mut lock = FrameLock::lock(avvulk, hwfc_ref, vkframe);
+        let vkframe = lock.get_vkframe();
 
         /* Assert single image output */
         assert!(vkframe.img[1..]
             .iter()
             .all(|x| vk::Image::from_raw(*x as _).is_null()));
-
-        assert!(avvulk.format[0] == (vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32));
 
         let wait_sems = &[vk::Semaphore::from_raw(vkframe.sem[0] as _)];
         let wait_values = &[vkframe.sem_value[0]];
@@ -1485,7 +1591,8 @@ pub fn start_dmavid_decode_hw(
             pre_transfer_barriers,
         );
         /* Transition the staging images from undefined, discarding their previous
-         * contents; the images will be entirely filled by the following copy operations. */
+         * contents; the parts of the images used will entirely filled by the
+         * following copy operations. */
         let pre_transfer_barriers2 = &[
             image_layout_transition(
                 state_data.plane_images[0],
@@ -1518,8 +1625,8 @@ pub fn start_dmavid_decode_hw(
             dst_subresource: subresource_layer(vk::ImageAspectFlags::COLOR),
             dst_offset: vk::Offset3D::default(),
             extent: vk::Extent3D {
-                width: frame_width,
-                height: frame_height,
+                width: frame_width.min(state_data.main_size.0),
+                height: frame_height.min(state_data.main_size.1),
                 depth: 1,
             },
         }];
@@ -1529,8 +1636,8 @@ pub fn start_dmavid_decode_hw(
             dst_subresource: subresource_layer(vk::ImageAspectFlags::COLOR),
             dst_offset: vk::Offset3D::default(),
             extent: vk::Extent3D {
-                width: frame_width / 2,
-                height: frame_height / 2,
+                width: frame_width.min(state_data.main_size.0) / 2,
+                height: frame_height.min(state_data.main_size.1) / 2,
                 depth: 1,
             },
         }];
@@ -1676,7 +1783,7 @@ pub fn start_dmavid_decode_hw(
         /* Unlock frame, now that command is submitted. (Note: unlocking before
          * submission could risk timeline semaphore value updates and monotonicity
          * violations */
-        avvulk.unlock_frame.as_ref().unwrap()(hwfc_ref, vkframe);
+        drop(lock);
 
         let mut av_packet_ref = av_packet;
         video
@@ -1716,10 +1823,18 @@ pub fn start_dmavid_decode_sw(
         packet.len()
     );
     unsafe {
-        let av_packet = video.bindings.av_packet_alloc();
-        video
+        let mut av_packet = video.bindings.av_packet_alloc();
+        if av_packet.is_null() {
+            return Err(tag!("Failed to allocate container for video packet"));
+        }
+        if video
             .bindings
-            .av_new_packet(av_packet, packet.len().try_into().unwrap());
+            .av_new_packet(av_packet, packet.len().try_into().unwrap())
+            != 0
+        {
+            video.bindings.av_packet_free(&mut av_packet);
+            return Err(tag!("Failed to allocate buffers for video packet"));
+        }
         (*av_packet).data.copy_from(packet.as_ptr(), packet.len());
 
         let dec_inner = state.inner.lock().unwrap();
@@ -1727,29 +1842,49 @@ pub fn start_dmavid_decode_sw(
         avcodec_send_packet(&video.bindings, dec_inner.ctx, av_packet)?;
 
         let frame: *mut AVFrame = video.bindings.av_frame_alloc();
+        if frame.is_null() {
+            return Err(tag!("Failed to allocate frame"));
+        }
 
         avcodec_receive_frame(&video.bindings, dec_inner.ctx, frame)?;
 
-        let ext_w = (*dec_inner.ctx).width as usize;
-        let ext_h = (*dec_inner.ctx).height as usize;
-        assert!(ext_w % 2 == 0 && ext_h % 2 == 0);
+        let frame_width = u32::try_from((*frame).width).unwrap();
+        let frame_height = u32::try_from((*frame).height).unwrap();
+        assert!(frame_width % 2 == 0 && frame_height % 2 == 0);
 
-        let ystride = (*frame).linesize[0] as usize;
-        let ustride = (*frame).linesize[1] as usize;
-        let vstride = (*frame).linesize[2] as usize;
+        if frame_width < 8 * state.target.width.div_ceil(8)
+            || frame_height < 8 * state.target.height.div_ceil(8)
+        {
+            return Err(tag!(
+                "Stream image size {}x{} is too small (< {}x{} input size for yuv conversion)",
+                frame_width,
+                frame_height,
+                8 * state.target.width.div_ceil(8),
+                8 * state.target.height.div_ceil(8)
+            ));
+        }
 
-        let buf_y = vulkan_get_buffer(&state.target.vulk, ystride * ext_h, true)?;
-        let buf_u = vulkan_get_buffer(&state.target.vulk, ustride * (ext_h / 2), true)?;
-        let buf_v = vulkan_get_buffer(&state.target.vulk, vstride * (ext_h / 2), true)?;
+        let stride_y = (*frame).linesize[0] as usize;
+        let stride_u = (*frame).linesize[1] as usize;
+        let stride_v = (*frame).linesize[2] as usize;
+
+        let size_y = stride_y.checked_mul(frame_height as usize).unwrap();
+        let size_u = stride_u.checked_mul(frame_height as usize / 2).unwrap();
+        let size_v = stride_v.checked_mul(frame_height as usize / 2).unwrap();
+
+        let buf_y = vulkan_get_buffer(&state.target.vulk, size_y, true)?;
+        let buf_u = vulkan_get_buffer(&state.target.vulk, size_u, true)?;
+        let buf_v = vulkan_get_buffer(&state.target.vulk, size_v, true)?;
         let view_y = buf_y.get_write_view();
         let view_u = buf_u.get_write_view();
         let view_v = buf_v.get_write_view();
 
         {
             // TODO: avoid this copy by implementing AVCodecContext.get_buffer2
-            let ydata: &[u8] = &*slice_from_raw_parts((*frame).data[0], ystride * ext_h);
-            let udata: &[u8] = &*slice_from_raw_parts((*frame).data[1], ustride * (ext_h / 2));
-            let vdata: &[u8] = &*slice_from_raw_parts((*frame).data[2], vstride * (ext_h / 2));
+            // (all decoders used support AV_CODEC_CAP_DR1)
+            let ydata: &[u8] = &*slice_from_raw_parts((*frame).data[0], size_y);
+            let udata: &[u8] = &*slice_from_raw_parts((*frame).data[1], size_u);
+            let vdata: &[u8] = &*slice_from_raw_parts((*frame).data[2], size_v);
 
             view_y.data.copy_from_slice(ydata);
             view_u.data.copy_from_slice(udata);
@@ -1943,9 +2078,9 @@ pub fn start_dmavid_decode_sw(
         let push_u8_mtx = pack_glsl_mat3x4(YUV_TO_RGB);
         let mut push_u8: [u8; 60] = [0; 60];
         push_u8[..48].copy_from_slice(&push_u8_mtx);
-        push_u8[48..52].copy_from_slice(&(ystride as i32).to_le_bytes());
-        push_u8[52..56].copy_from_slice(&(ustride as i32).to_le_bytes());
-        push_u8[56..60].copy_from_slice(&(vstride as i32).to_le_bytes());
+        push_u8[48..52].copy_from_slice(&(stride_y as i32).to_le_bytes());
+        push_u8[52..56].copy_from_slice(&(stride_u as i32).to_le_bytes());
+        push_u8[56..60].copy_from_slice(&(stride_v as i32).to_le_bytes());
         vulk.dev.cmd_push_constants(
             cb,
             video.yuv420_buf_to_rgb.pipeline_layout,
@@ -2308,8 +2443,8 @@ pub fn setup_video_encode(
 pub fn start_dmavid_encode_hw(
     state: &Arc<VideoEncodeState>,
     pool: &Arc<VulkanCommandPool>,
-    wait_semaphores: &[(Arc<VulkanTimelineSemaphore>, u64)],
-    wait_binary_semaphores: &[VulkanBinarySemaphore],
+    wait_semaphores: Vec<(Arc<VulkanTimelineSemaphore>, u64)>,
+    wait_binary_semaphore: Option<VulkanBinarySemaphore>,
 ) -> Result<Vec<u8>, String> {
     let vulk: &VulkanDevice = &state.target.vulk;
     let video = vulk.video.as_ref().unwrap();
@@ -2338,16 +2473,22 @@ pub fn start_dmavid_encode_hw(
         }
         let hw_fr_ref = (*frame).hw_frames_ctx.as_ref().unwrap();
         let hwfc_ref = hw_fr_ref.data.cast::<AVHWFramesContext>().as_mut().unwrap();
-        let vk_fc = hwfc_ref
-            .hwctx
-            .cast::<AVVulkanFramesContext>()
-            .as_mut()
-            .unwrap();
+        let vk_fc = hwfc_ref.hwctx.cast::<AVVulkanFramesContext>();
+        assert!(
+            vk_fc.as_ref().unwrap().format[0] == vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as _
+        );
+
+        let (fc_width, fc_height): (u32, u32) = (
+            hwfc_ref.width.try_into().unwrap(),
+            hwfc_ref.height.try_into().unwrap(),
+        );
+        assert!((fc_width, fc_height) == state_data.main_size);
+
         let vkframe = ((*frame).data[0]).cast::<AVVkFrame>().as_mut().unwrap();
         /* Lock frame, to prevent concurrent modifications */
-        vk_fc.lock_frame.as_ref().unwrap()(hwfc_ref, vkframe);
+        let mut lock = FrameLock::lock(vk_fc, hwfc_ref, vkframe);
+        let vkframe = lock.get_vkframe();
 
-        assert!(vk_fc.format[0] == vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as _);
         assert!(vkframe.img[1..]
             .iter()
             .all(|x| vk::Image::from_raw(*x as _).is_null()));
@@ -2357,8 +2498,10 @@ pub fn start_dmavid_encode_hw(
         let mut wait_values = vec![vkframe.sem_value[0]];
         wait_sems.extend(wait_semaphores.iter().map(|x| x.0.semaphore));
         wait_values.extend(wait_semaphores.iter().map(|x| x.1));
-        wait_sems.extend(wait_binary_semaphores.iter().map(|x| x.semaphore));
-        wait_values.extend(wait_binary_semaphores.iter().map(|_| u64::MAX));
+        if let Some(bs) = &wait_binary_semaphore {
+            wait_sems.push(bs.semaphore);
+            wait_values.push(u64::MAX);
+        }
 
         let init_layout = vkframe.layout[0];
         let dst_img = vk::Image::from_raw(vkframe.img[0] as _);
@@ -2520,10 +2663,10 @@ pub fn start_dmavid_encode_hw(
             &push_u8,
         );
         /* Fill every pixel of the Y and CbCr planes */
-        assert!(hwfc_ref.width % 16 == 0);
-        assert!(hwfc_ref.height % 16 == 0);
-        let xgroups = (hwfc_ref.width / 16) as u32;
-        let ygroups = (hwfc_ref.height / 16) as u32;
+        assert!(fc_width % 16 == 0);
+        assert!(fc_height % 16 == 0);
+        let xgroups = fc_width / 16;
+        let ygroups = fc_height / 16;
         vulk.dev.cmd_dispatch(cb, xgroups, ygroups, 1);
 
         let exit_barriers = &[qfot_release_image_memory_barrier(
@@ -2592,8 +2735,8 @@ pub fn start_dmavid_encode_hw(
             dst_subresource: subresource_layer(vk::ImageAspectFlags::PLANE_0),
             dst_offset: vk::Offset3D::default(),
             extent: vk::Extent3D {
-                width: hwfc_ref.width as u32,
-                height: hwfc_ref.height as u32,
+                width: fc_width,
+                height: fc_height,
                 depth: 1,
             },
         }];
@@ -2603,8 +2746,8 @@ pub fn start_dmavid_encode_hw(
             dst_subresource: subresource_layer(vk::ImageAspectFlags::PLANE_1),
             dst_offset: vk::Offset3D::default(),
             extent: vk::Extent3D {
-                width: (hwfc_ref.width as u32) / 2,
-                height: (hwfc_ref.height as u32) / 2,
+                width: fc_width / 2,
+                height: fc_height / 2,
                 depth: 1,
             },
         }];
@@ -2663,11 +2806,14 @@ pub fn start_dmavid_encode_hw(
         /* Unlock frame, now that command is submitted. (Note: unlocking before
          * submission could risk timeline semaphore value updates and monotonicity
          * violations */
-        vk_fc.unlock_frame.as_ref().unwrap()(hwfc_ref, vkframe);
+        drop(lock);
 
         avcodec_send_frame(&video.bindings, enc_inner.ctx, frame)?;
 
         let mut packet: *mut AVPacket = video.bindings.av_packet_alloc();
+        if packet.is_null() {
+            return Err(tag!("Failed to allocate container for video packet"));
+        }
 
         avcodec_receive_packet(&video.bindings, enc_inner.ctx, packet)?;
 
@@ -2679,6 +2825,10 @@ pub fn start_dmavid_encode_hw(
             .map_err(|_| "Failed to free descriptor set")
             .unwrap();
         vulk.dev.destroy_descriptor_pool(desc_pool, None);
+
+        /* This keeps semaphores alive until copy operations complete */
+        drop(wait_binary_semaphore);
+        drop(wait_semaphores);
 
         let mut f = frame;
         video.bindings.av_frame_free(&mut f);
@@ -2695,8 +2845,8 @@ pub fn start_dmavid_encode_hw(
 pub fn start_dmavid_encode_sw(
     state: &Arc<VideoEncodeState>,
     pool: &Arc<VulkanCommandPool>,
-    wait_semaphores: &[(Arc<VulkanTimelineSemaphore>, u64)],
-    wait_binary_semaphores: &[VulkanBinarySemaphore],
+    wait_semaphores: Vec<(Arc<VulkanTimelineSemaphore>, u64)>,
+    wait_binary_semaphore: Option<VulkanBinarySemaphore>,
 ) -> Result<Vec<u8>, String> {
     let vulk: &VulkanDevice = &state.target.vulk;
     let video = vulk.video.as_ref().unwrap();
@@ -2977,7 +3127,7 @@ pub fn start_dmavid_encode_sw(
         let mut waitv_values: Vec<u64> = wait_semaphores.iter().map(|x| x.1).collect();
         let mut waitv_semaphores: Vec<vk::Semaphore> =
             wait_semaphores.iter().map(|x| x.0.semaphore).collect();
-        for bs in wait_binary_semaphores {
+        if let Some(bs) = &wait_binary_semaphore {
             waitv_values.push(u64::MAX);
             waitv_semaphores.push(bs.semaphore);
         }
@@ -3025,14 +3175,19 @@ pub fn start_dmavid_encode_sw(
         (*frame).data[1] = view_u.data.as_ptr() as *mut u8;
         (*frame).data[2] = view_v.data.as_ptr() as *mut u8;
 
-        // TODO: refcounting frame may avoid ffmpeg-side copies?
+        /* Because the frame is not refcounted, this may copy the frame
+         * contents, which can be somewhat inefficient. TODO: use
+         * reference counting and allocate buffers from larger pools */
         avcodec_send_frame(&video.bindings, enc_inner.ctx, frame)?;
 
         let mut packet: *mut AVPacket = video.bindings.av_packet_alloc();
+        if packet.is_null() {
+            return Err(tag!("Failed to allocate container for video packet"));
+        }
 
         avcodec_receive_packet(&video.bindings, enc_inner.ctx, packet)?;
 
-        /* Keep frame data alive until processing is done? TODO: what does ffmpeg require? It might want to hold onto the frame a bit longer */
+        /* Technically these could be dropped at `avcodec_send_frame` */
         drop(view_y);
         drop(view_u);
         drop(view_v);
@@ -3054,6 +3209,10 @@ pub fn start_dmavid_encode_sw(
         drop(buf_u);
         drop(buf_v);
 
+        /* This keeps semaphores alive until copy operations complete */
+        drop(wait_binary_semaphore);
+        drop(wait_semaphores);
+
         let mut f = frame;
         video.bindings.av_frame_free(&mut f);
 
@@ -3070,13 +3229,13 @@ pub fn start_dmavid_encode_sw(
 pub fn start_dmavid_encode(
     state: &Arc<VideoEncodeState>,
     pool: &Arc<VulkanCommandPool>,
-    wait_semaphores: &[(Arc<VulkanTimelineSemaphore>, u64)],
-    wait_binary_semaphores: &[VulkanBinarySemaphore],
+    wait_semaphores: Vec<(Arc<VulkanTimelineSemaphore>, u64)>,
+    wait_binary_semaphore: Option<VulkanBinarySemaphore>,
 ) -> Result<Vec<u8>, String> {
     if matches!(state.data, VideoEncodeStateData::SW) {
-        start_dmavid_encode_sw(state, pool, wait_semaphores, wait_binary_semaphores)
+        start_dmavid_encode_sw(state, pool, wait_semaphores, wait_binary_semaphore)
     } else {
-        start_dmavid_encode_hw(state, pool, wait_semaphores, wait_binary_semaphores)
+        start_dmavid_encode_hw(state, pool, wait_semaphores, wait_binary_semaphore)
     }
 }
 
@@ -3376,7 +3535,8 @@ fn test_video(try_hardware: bool) {
 
                         copy_onto_dmabuf(&dmabuf1, &copy1, &data).unwrap();
 
-                        let packet = start_dmavid_encode(&enc_state, &pool, &[], &[]).unwrap();
+                        let packet =
+                            start_dmavid_encode(&enc_state, &pool, Vec::new(), None).unwrap();
 
                         let vid_op = start_dmavid_apply(&dec_state, &pool, &packet).unwrap();
                         vid_op.wait_until_done().unwrap();
