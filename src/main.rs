@@ -1711,7 +1711,7 @@ fn run_client_inner(
     conn_args: &[&OsStr],
     wayland_display: &OsStr,
     connections: &mut BTreeMap<u32, std::process::Child>,
-) -> Result<Option<std::process::Child>, String> {
+) -> Result<(Option<std::process::Child>, Option<wait::WaitStatus>), String> {
     socket::listen(&channel_socket, socket::Backlog::MAXCONN)
         .map_err(|x| tag!("Failed to listen to socket: {}", x))?;
 
@@ -1739,6 +1739,9 @@ fn run_client_inner(
         .map_err(|x| tag!("Failed to lookup path to own executable: {}", x))?
         .into_os_string();
 
+    /* Set if polling already reaped `cmd_child`, whose status can then no longer be waited for */
+    let mut cmd_status = None;
+
     'outer: loop {
         /* Handle any child process exits (including the case where cmd_child exited immediately)*/
         loop {
@@ -1746,10 +1749,10 @@ fn run_client_inner(
             match res {
                 Ok((status, reaped)) => match status {
                     wait::WaitStatus::Exited(pid, _code) => {
-                        if let Some(ref mut c) = cmd_child {
+                        if let Some(ref c) = cmd_child {
                             if pid.as_raw() as u32 == c.id() {
-                                if !reaped {
-                                    let _ = c.wait();
+                                if reaped {
+                                    cmd_status = Some(status);
                                 }
                                 debug!("Exiting, main command has stopped");
                                 break 'outer;
@@ -1758,10 +1761,10 @@ fn run_client_inner(
                         prune_connections(connections, pid);
                     }
                     wait::WaitStatus::Signaled(pid, _signal, _bool) => {
-                        if let Some(ref mut c) = cmd_child {
+                        if let Some(ref c) = cmd_child {
                             if pid.as_raw() as u32 == c.id() {
-                                if !reaped {
-                                    let _ = c.wait();
+                                if reaped {
+                                    cmd_status = Some(status);
                                 }
                                 debug!("Exiting, main command has stopped");
                                 break 'outer;
@@ -1837,7 +1840,7 @@ fn run_client_inner(
             }
         }
     }
-    Ok(cmd_child)
+    Ok((cmd_child, cmd_status))
 }
 
 /** `waypipe-client` logic for the multiple connection case */
@@ -1861,7 +1864,7 @@ fn run_client_multi(
     let (channel_socket, sock_cleanup) = socket_create_and_bind(socket_path, cwd, true, true)?;
 
     let mut connections = BTreeMap::new();
-    let cmd_child = run_client_inner(
+    let (cmd_child, cmd_status) = run_client_inner(
         &channel_socket,
         command,
         &conn_args,
@@ -1873,7 +1876,10 @@ fn run_client_multi(
     debug!("Shutting down");
     wait_for_connnections(connections);
 
-    let exit = wait_for_child(cmd_child)?;
+    let exit = match cmd_status {
+        Some(status) => exit_code_from_wait_status(status)?,
+        None => wait_for_child(cmd_child)?,
+    };
     debug!("Done");
     Ok(exit)
 }
