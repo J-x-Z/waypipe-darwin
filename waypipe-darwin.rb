@@ -1,9 +1,9 @@
 class WaypipeDarwin < Formula
   desc "Proxy for Wayland clients with macOS transport support"
   homepage "https://github.com/J-x-Z/waypipe-darwin"
-  url "https://github.com/J-x-Z/waypipe-darwin/archive/refs/tags/v0.11.2-darwin.1.tar.gz"
-  version "0.11.2-darwin.1"
-  sha256 "c273ee104a00a7b91d8ba4a7a7df0ff79b0b0ce1e724985685bb86b5c2cd5fa6"
+  url "https://github.com/J-x-Z/waypipe-darwin/archive/refs/tags/v0.11.3-darwin.1.tar.gz"
+  version "0.11.3-darwin.1"
+  sha256 "a4abf8130e96c5b64a4f6b01e7b44746241b88203bca242175dd14a61eaffa4b"
   license "GPL-3.0-or-later"
   head "https://github.com/J-x-Z/waypipe-darwin.git", branch: "main"
 
@@ -24,8 +24,11 @@ class WaypipeDarwin < Formula
 
   test do
     output = shell_output("#{bin}/waypipe --version")
-    assert_match "waypipe 0.11.2", output
+    assert_match "waypipe 0.11.3", output
     assert_match "lz4: true", output
     assert_match "zstd: true", output
+    ENV["WAYLAND_DISPLAY"] = "wayland-test"
+    ENV.delete("WAYLAND_SOCKET")
+    system bin/"waypipe", "--ssh-bin", "/usr/bin/true", "ssh", "test.invalid", "true"
   end
 end
